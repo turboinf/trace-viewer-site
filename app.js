@@ -18,6 +18,9 @@
     showGaps: true,
     showDeps: true,
     splitSubsystems: false,
+    showUtil: true,
+    selectedIntrinsic: "",   // Intrinsic Mix row key picked: "<intrinsic>|<dtype>" or "<intrinsic>" (see intrinsicByDtype)
+    intrinsicByDtype: true,
     lockSync: true,
     // Selected timeline event for dependency arrows + Bubble Inspector
     // { pane: "single"|"a"|"b", traceKey, eventId }
@@ -64,6 +67,7 @@
   const chkDeps = document.getElementById("chk-deps");
   const chkSubsystems = document.getElementById("chk-subsystems");
   const chkLock = document.getElementById("chk-lock");
+  const chkUtil = document.getElementById("chk-util");
   const storySection = document.getElementById("story-section");
   const storyBody = document.getElementById("story-body");
   const storyPills = document.getElementById("story-pills");
@@ -129,9 +133,11 @@
   function matchesFilter(e) {
     const q = state.searchQuery.trim().toLowerCase();
     const sel = state.selectedOp;
-    if (!q && !sel) return true;
+    const selI = state.selectedIntrinsic;
+    if (!q && !sel && !selI) return true;
     const base = baseOpName(e.name);
     if (sel && base !== sel) return false;
+    if (selI && intrinsicKey(e) !== selI) return false;
     if (q && !(e.name || "").toLowerCase().includes(q) && !(e.cat || "").toLowerCase().includes(q)) {
       return false;
     }
@@ -143,6 +149,130 @@
     const s = arr.slice().sort((a, b) => a - b);
     const m = Math.floor(s.length / 2);
     return s.length % 2 ? s[m] : 0.5 * (s[m - 1] + s[m]);
+  }
+
+  // ---- Generic per-event cost model (model-agnostic) ----
+  // Any trace can opt in by giving events args.{kernel, intrinsic, dtype, peak, flops, bytes, cost_basis}
+  // and the trace metadata.hw = {name, compute: {peakKey: FLOP/s}, dram_Bps}. See tools/annotate_cost.py.
+  const NOT_ANNOTATED = "(not annotated)";
+
+  function intrinsicKey(e) {
+    const a = e.args || {};
+    if (!a.intrinsic && a.flops == null && a.bytes == null) return NOT_ANNOTATED;
+    return state.intrinsicByDtype ? `${a.intrinsic || "?"}|${a.dtype || "?"}` : `${a.intrinsic || "?"}`;
+  }
+
+  function fmtSI(v, unit, digits = 2) {
+    if (v == null || !isFinite(v)) return "—";
+    const units = [[1e15, "P"], [1e12, "T"], [1e9, "G"], [1e6, "M"], [1e3, "k"]];
+    for (const [m, p] of units) if (Math.abs(v) >= m) return `${(v / m).toFixed(digits)} ${p}${unit}`;
+    return `${v.toFixed(digits)} ${unit}`;
+  }
+
+  function fmtPct(frac, digits = 1) {
+    return frac == null || !isFinite(frac) ? "—" : `${(100 * frac).toFixed(digits)}%`;
+  }
+
+  // Modeled memory traffic as % of the DRAM peak. Above 100% the excess must have been served by on-chip caches (the GPU
+  // last-level cache or the SoC SLC; DRAM itself cannot exceed its peak); flagged, and the tooltip says how much at least.
+  function fmtTraffic(bw, dramBps, { short = false } = {}) {
+    if (bw == null || !isFinite(bw)) return { text: "—", title: "", over: false };
+    const rate = fmtSI(bw, "B/s", 1);
+    if (!dramBps) return { text: rate, title: rate, over: false };
+    const peak = fmtSI(dramBps, "B/s", 0);
+    const pct = `${((100 * bw) / dramBps).toFixed(0)}%`;
+    const over = bw > dramBps;
+    const slc = over ? ` — above the DRAM peak: ≥ ${fmtSI(bw - dramBps, "B/s", 0)} served by caches` : "";
+    return {
+      text: short ? pct : `${pct} of DRAM peak (${rate})${slc}`,
+      title: `${rate} = ${pct} of the ${peak} DRAM peak${slc}`,
+      over,
+    };
+  }
+
+  // ---- Sampled hardware counters (args.hw_counters from ./viewer import-gpu-counters; units in metadata.hw_counters) ----
+  // Table columns for counters a trace carries, by Apple's counter name; "dram" shows GB/s as % of the DRAM peak.
+  const HW_COUNTER_COLUMNS = [
+    { name: "Buffer L1 Miss Rate", short: "L1 miss" },
+    { name: "Last Level Cache Utilization", short: "LLC util" },
+    { name: "GPU Bandwidth", short: "Ext BW", dram: true },
+  ];
+
+  function hwCounterInfo(traceKey) {
+    return state.traces[traceKey]?.data?.metadata?.hw_counters || null;
+  }
+
+  function fmtHwCounter(name, v, info, dramBps, { dram = false } = {}) {
+    if (v == null || !isFinite(v)) return "—";
+    const u = info?.[name]?.unit || "";
+    if (dram && dramBps && /GB\/s/.test(u)) return `${((100 * v * 1e9) / dramBps).toFixed(0)}%`;
+    if (u === "%") return `${v.toFixed(1)}%`;
+    return `${v >= 100 ? v.toFixed(0) : v.toFixed(2)} ${u}`.trim();
+  }
+
+  function bsearchLE(arr, x) {
+    let lo = 0, hi = arr.length - 1, r = -1;
+    while (lo <= hi) {
+      const m = (lo + hi) >> 1;
+      if (arr[m] <= x) { r = m; lo = m + 1; } else hi = m - 1;
+    }
+    return r;
+  }
+
+  // Attach e._cost to annotated events and build the instantaneous utilization step function:
+  // at any time t, compute = sum over running events of (achieved FLOP/s / that event's own peak),
+  // bw = sum of (bytes/s / DRAM peak). Steps hold from util.t[i] to util.t[i+1].
+  function computeCosts(xs, lanes, hw) {
+    let any = false;
+    for (const e of xs) {
+      const a = e.args || {};
+      if (a.flops == null && a.bytes == null && !a.intrinsic) continue;
+      any = true;
+      const s = (e.dur || 0) * 1e-6;
+      const peakVal = hw && hw.compute && a.peak ? hw.compute[a.peak] || null : null;
+      const rate = a.flops != null && s > 0 ? a.flops / s : null;
+      const bw = a.bytes != null && s > 0 ? a.bytes / s : null;
+      e._cost = {
+        flops: a.flops ?? null, bytes: a.bytes ?? null, rate, bw, peakKey: a.peak || null, peakVal,
+        cFrac: rate != null && peakVal ? rate / peakVal : null,
+        bFrac: bw != null && hw && hw.dram_Bps ? bw / hw.dram_Bps : null,
+        dramBps: hw && hw.dram_Bps ? hw.dram_Bps : null,
+        kernel: a.kernel || null, intrinsic: a.intrinsic || null, dtype: a.dtype || null,
+        basis: a.cost_basis || null, note: a.note || null,
+        flopsExec: a.flops_exec ?? null,
+      };
+    }
+    if (!any) return null;
+    const gpuLanes = lanes.filter((l) => l.isGpu);
+    const pool = gpuLanes.length ? gpuLanes.flatMap((l) => l.events) : xs;
+    const pts = [];
+    let flops = 0, bytes = 0, busyUs = 0;
+    for (const e of pool) {
+      if (!e._cost) continue;
+      const c = e._cost.cFrac || 0, b = e._cost.bFrac || 0;
+      pts.push([e.ts, 1, c, b, e], [e.ts + (e.dur || 0), -1, c, b, e]);
+      flops += e._cost.flops || 0;
+      bytes += e._cost.bytes || 0;
+    }
+    pts.sort((p, q) => p[0] - q[0] || p[1] - q[1]);
+    const t = [], cv = [], bv = [], top = [];
+    let c = 0, b = 0, lastBusyStart = null;
+    const active = new Set();
+    for (let i = 0; i < pts.length; ) {
+      const ti = pts[i][0];
+      while (i < pts.length && pts[i][0] === ti) {
+        const p = pts[i++];
+        if (p[1] > 0) { c += p[2]; b += p[3]; active.add(p[4]); }
+        else { c -= p[2]; b -= p[3]; active.delete(p[4]); }
+      }
+      if (!active.size) { c = 0; b = 0; }
+      if (active.size && lastBusyStart == null) lastBusyStart = ti;
+      if (!active.size && lastBusyStart != null) { busyUs += ti - lastBusyStart; lastBusyStart = null; }
+      let dom = null;
+      for (const e of active) if (!dom || (e.dur || 0) > (dom.dur || 0)) dom = e;
+      t.push(ti); cv.push(Math.max(0, c)); bv.push(Math.max(0, b)); top.push(dom);
+    }
+    return { t, c: cv, b: bv, top, flops, bytes, busyUs, hw: hw || null };
   }
 
   // ---- Trace Parser + Causal Dependency Graph + Legacy Bubble Fallback ----
@@ -381,9 +511,10 @@
       };
     }
 
+    const util = computeCosts(xs, lanes, data.metadata?.hw || null);
     return {
       xs, lanes, minT, maxT, spanUs: Math.max(1, maxT - minT),
-      gpuSummary, evById, incoming, outgoing, hasExactDeps,
+      gpuSummary, evById, incoming, outgoing, hasExactDeps, util,
     };
   }
 
@@ -675,6 +806,117 @@
     return out;
   }
 
+  // ---- Instantaneous GPU utilization rows (compute % of each op's own peak; DRAM BW % in a separate row) ----
+  const UTIL_ROWS = [
+    { key: "c", label: "GPU compute", sub: "% of each op's peak", stroke: "#859900", fill: "rgba(133, 153, 0, 0.45)" },
+    { key: "b", label: "Memory traffic", sub: "GB/s (modeled)", sub2: "orange = cache-served", stroke: "#268bd2", fill: "rgba(38, 139, 210, 0.35)" },
+  ];
+
+  function utilRowHeight() {
+    return state.mode === "compare" ? 44 : 64;
+  }
+
+  function drawUtilBand(ctx, parsed, { W, leftPad, plotW, y, absStart, span, outRects, gap }) {
+    const u = parsed.util;
+    const npx = Math.max(1, Math.floor(plotW));
+    const cols = { c: new Float64Array(npx), b: new Float64Array(npx) };
+    // Time-weighted average of the step functions over each pixel column (exact when zoomed in)
+    let k = bsearchLE(u.t, absStart);
+    for (let px = 0; px < npx; px++) {
+      const tA = absStart + (px * span) / npx;
+      const tB = absStart + ((px + 1) * span) / npx;
+      let cur = tA, aC = 0, aB = 0;
+      while (cur < tB) {
+        while (k + 1 < u.t.length && u.t[k + 1] <= cur) k++;
+        const nxt = k + 1 < u.t.length ? Math.min(tB, u.t[k + 1]) : tB;
+        if (k >= 0) { aC += u.c[k] * (nxt - cur); aB += u.b[k] * (nxt - cur); }
+        cur = nxt;
+      }
+      cols.c[px] = aC / (tB - tA);
+      cols.b[px] = aB / (tB - tA);
+    }
+    const rowH = utilRowHeight();
+    UTIL_ROWS.forEach((row, ri) => {
+      const ry = y + ri * (rowH + gap);
+      const col = cols[row.key];
+      let maxV = 0;
+      for (let px = 0; px < npx; px++) maxV = Math.max(maxV, col[px]);
+      const top = Math.max(1, Math.min(2, Math.ceil(maxV * 4) / 4));   // 100% scale; up to 200% when cache-resident traffic exceeds DRAM peak
+      const plotTop = ry + 8, plotBot = ry + rowH - 4;
+      const yOf = (v) => plotBot - (Math.min(v, top) / top) * (plotBot - plotTop);
+
+      ctx.fillStyle = cssVar("--lane-odd");
+      ctx.fillRect(0, ry, W, rowH);
+      ctx.fillStyle = row.stroke;
+      ctx.fillRect(8, ry + 8, 10, 8);
+      ctx.fillStyle = cssVar("--fg-strong");
+      ctx.font = "bold 11px ui-monospace, monospace";
+      ctx.fillText(row.label, 22, ry + 16);
+      ctx.font = "10px ui-monospace, monospace";
+      ctx.fillStyle = cssVar("--muted");
+      if (rowH >= 40) ctx.fillText(row.sub, 22, ry + 29);
+      if (ri === 0 && u.hw?.name && rowH >= 56) ctx.fillText(u.hw.name.slice(0, 30), 22, ry + 42);
+      if (row.sub2 && rowH >= 56) { ctx.fillStyle = "#cb4b16"; ctx.fillText(row.sub2, 22, ry + 42); }
+
+      ctx.font = "9.5px ui-monospace, monospace";
+      for (const v of [0.5, 1, 1.5, 2]) {
+        if (v > top) break;
+        const yy = yOf(v);
+        if (v < top) {   // the top of the scale is implied; no line there
+          ctx.strokeStyle = cssVar("--grid-line");
+          ctx.lineWidth = 1;
+          ctx.beginPath(); ctx.moveTo(leftPad, yy); ctx.lineTo(leftPad + plotW, yy); ctx.stroke();
+        }
+        ctx.fillStyle = cssVar("--muted");
+        const dram = u.hw?.dram_Bps;
+        const lbl = row.key === "b" && dram ? fmtSI(v * dram, "B/s", 0) : `${Math.round(v * 100)}%`;
+        ctx.fillText(lbl, leftPad - 6 - ctx.measureText(lbl).width, yy + 3);
+      }
+
+      ctx.save();
+      ctx.beginPath();
+      ctx.rect(leftPad, ry, plotW, rowH);
+      ctx.clip();
+      ctx.beginPath();
+      ctx.moveTo(leftPad, plotBot);
+      for (let px = 0; px < npx; px++) {
+        const yy = yOf(col[px]);
+        ctx.lineTo(leftPad + px, yy);
+        ctx.lineTo(leftPad + px + 1, yy);
+      }
+      ctx.lineTo(leftPad + npx, plotBot);
+      ctx.closePath();
+      ctx.fillStyle = row.fill;
+      ctx.fill();
+      ctx.strokeStyle = row.stroke;
+      ctx.lineWidth = 1;
+      ctx.stroke();
+      if (row.key === "b") {
+        // DRAM cannot exceed its peak: modeled traffic above the DRAM-peak level must have been served by caches
+        ctx.fillStyle = "rgba(203, 75, 22, 0.75)";
+        const y1 = yOf(1);
+        for (let px = 0; px < npx; px++) if (col[px] > 1) { const yy = yOf(col[px]); ctx.fillRect(leftPad + px, yy, 1, y1 - yy); }
+      }
+      ctx.restore();
+
+      outRects.push({
+        x: leftPad, y: ry, w: plotW, h: rowH,
+        probe: (mx) => {
+          const t = absStart + ((mx - leftPad) / plotW) * span;
+          const i = bsearchLE(u.t, t);
+          const px = Math.max(0, Math.min(npx - 1, Math.floor(mx - leftPad)));
+          return {
+            util: true, row: row.key, t, minT: parsed.minT,
+            c: i >= 0 ? u.c[i] : 0, b: i >= 0 ? u.b[i] : 0,
+            avgC: cols.c[px], avgB: cols.b[px], pxUs: span / npx, dram: u.hw?.dram_Bps || 0,
+            e: i >= 0 ? u.top[i] : null,
+          };
+        },
+      });
+    });
+    return UTIL_ROWS.length * (rowH + gap);
+  }
+
   // ---- Generic Canvas Timeline Renderer (shared by single + compare panes) ----
   function drawPane(canvas, parsed, relStartUs, relEndUs, outRects, selectedEvId) {
     outRects.length = 0;
@@ -692,7 +934,9 @@
     const dispLanes = buildDisplayLanes(parsed);
     const evAnchorY = new Map();
     const laneLayout = [];
-    let curY = topPad;
+    const utilOn = Boolean(state.showUtil && parsed.util && parsed.util.t.length);
+    const utilH = utilOn ? UTIL_ROWS.length * (utilRowHeight() + gap) : 0;
+    let curY = topPad + utilH;
     for (const lane of dispLanes) {
       const packed = assignSubRows(lane.events, (e) => e.ts, (e) => e.ts + (e.dur || 0), 5);
       const h = packed.numRows === 1 ? baseLaneH : Math.max(baseLaneH, packed.numRows * subRowH + 8);
@@ -771,7 +1015,8 @@
       }
     }
 
-    const filtering = Boolean(state.searchQuery.trim() || state.selectedOp);
+    const filtering = Boolean(state.searchQuery.trim() || state.selectedOp || state.selectedIntrinsic);
+    if (utilOn) drawUtilBand(ctx, parsed, { W, leftPad, plotW, y: topPad, absStart, span, outRects, gap });
     const gpuGaps = parsed.gpuSummary?.gaps || [];
     let drewGpuGaps = false;
 
@@ -989,6 +1234,8 @@
     if (ev.args?.reads?.length) metaParts.push(`Reads: ${ev.args.reads.join(", ")}`);
     if (ev.args?.writes?.length) metaParts.push(`Writes: ${ev.args.writes.join(", ")}`);
     document.getElementById("insp-meta").textContent = metaParts.join("  ·  ");
+    renderCostBox(ev, parsed);
+    renderHwCounters(ev, parsed, traceKey);
 
     // Primary blocker jump button
     const primaryUp = upEdges.find((e) => e.critical) || upEdges[0] || null;
@@ -1079,6 +1326,69 @@
     };
     renderDepList(document.getElementById("insp-up-list"), upEdges, true);
     renderDepList(document.getElementById("insp-down-list"), downEdges, false);
+  }
+
+  // Kernel / intrinsic / dtype / FLOPs / bytes / roofline readout for the selected event
+  function renderCostBox(ev, parsed) {
+    const box = document.getElementById("insp-cost");
+    const c = ev._cost;
+    if (!c) {
+      box.hidden = true;
+      return;
+    }
+    box.hidden = false;
+    const hw = parsed.util?.hw || null;
+    const ai = c.flops != null && c.bytes ? c.flops / c.bytes : null;
+    let bound = "—", roofEff = null;
+    if (ai != null && c.peakVal && hw?.dram_Bps) {
+      const ridge = c.peakVal / hw.dram_Bps;
+      const attainable = Math.min(c.peakVal, ai * hw.dram_Bps);
+      roofEff = c.rate != null ? c.rate / attainable : null;
+      bound = ai < ridge ? `memory (AI ${ai.toFixed(1)} < ridge ${ridge.toFixed(0)})` : `compute (AI ${ai.toFixed(0)} ≥ ridge ${ridge.toFixed(0)})`;
+    }
+    const chips = [
+      ["Kernel", c.kernel || "—"],
+      ["Intrinsic", c.intrinsic || "—"],
+      ["dtype", c.dtype || "—"],
+      ["FLOPs", fmtSI(c.flops, "FLOP")],
+      ...(c.flopsExec != null ? [["Executed FLOPs (tiles)", `${fmtSI(c.flopsExec, "FLOP")} · ${fmtPct(c.flops / c.flopsExec)} useful`]] : []),
+      ["Achieved", `${fmtSI(c.rate, "FLOP/s")} · ${fmtPct(c.cFrac)} of ${c.peakKey || "peak"}${c.peakVal ? ` (${fmtSI(c.peakVal, "FLOP/s", 1)})` : ""}`],
+      ["Memory traffic", fmtSI(c.bytes, "B")],
+      ["Traffic rate", fmtTraffic(c.bw, hw?.dram_Bps).text],
+      ["Roofline bound", bound],
+      ["% of roofline", fmtPct(roofEff)],
+      ["Cost basis", c.basis || "—"],
+    ];
+    box.innerHTML =
+      chips.map(([k, v]) => `<div class="cost-chip"><span class="cost-k">${escHtml(k)}</span><span class="cost-v">${escHtml(v)}</span></div>`).join("") +
+      (c.note ? `<div class="cost-note">${escHtml(c.note)}</div>` : "");
+  }
+
+  // Sampled hardware counters of the selected op, cache / memory first
+  function renderHwCounters(ev, parsed, traceKey) {
+    const box = document.getElementById("insp-hwc");
+    const hc = ev.args?.hw_counters;
+    if (!hc || !Object.keys(hc).length) {
+      box.hidden = true;
+      return;
+    }
+    box.hidden = false;
+    const info = hwCounterInfo(traceKey) || {};
+    const dram = parsed.util?.hw?.dram_Bps || null;
+    const rank = (n) => (/L1/.test(n) ? 0 : /Last Level Cache/.test(n) ? 1 : /MMU/.test(n) ? 2 : /Bandwidth/.test(n) ? 3 : 4);
+    const names = Object.keys(hc).sort((a, b) => rank(a) - rank(b) || a.localeCompare(b));
+    const cov = ev.args?.hw_counter_coverage;
+    box.innerHTML =
+      `<div class="hwc-head">Hardware counters <span class="hwc-sub">sampled by Instruments over this op` +
+      (cov != null ? ` · ${(100 * cov).toFixed(0)}% of its time covered` : "") + `</span></div>` +
+      names
+        .map((n) => {
+          const u = info[n]?.unit || "";
+          const extra = dram && /GB\/s/.test(u) && /^GPU (Read |Write )?Bandwidth$/.test(n) ? ` · ${fmtHwCounter(n, hc[n], info, dram, { dram: true })} of DRAM peak` : "";
+          return `<div class="cost-chip" title="${escHtml(info[n]?.description || n)}"><span class="cost-k">${escHtml(n)}</span>` +
+            `<span class="cost-v">${escHtml(fmtHwCounter(n, hc[n], info, dram) + extra)}</span></div>`;
+        })
+        .join("");
   }
 
   function jumpToNextBubble() {
@@ -1435,6 +1745,15 @@
       for (const arr of parsed.incoming.values()) edgeCount += arr.length;
       pills.push(`Causal edges: <b>${edgeCount}</b>`);
     }
+    if (parsed.util) {
+      const u = parsed.util;
+      const s = u.busyUs * 1e-6;
+      pills.push(`FLOPs: <b>${fmtSI(u.flops, "FLOP")}</b> → <b>${fmtSI(s > 0 ? u.flops / s : null, "FLOP/s", 1)}</b> avg while busy`);
+      pills.push(`Memory traffic: <b>${fmtSI(u.bytes, "B")}</b> → <b>${fmtSI(s > 0 ? u.bytes / s : null, "B/s", 0)}</b>`);
+      if (u.hw?.name) pills.push(`HW: <b>${escHtml(u.hw.name)}</b>`);
+      const cm = state.traces[state.currentKey]?.data?.metadata?.cost_model;
+      if (cm?.name) pills.push(`Cost model: <b>${escHtml(cm.name)}</b>`);
+    }
     const meta = state.traces[state.currentKey]?.data?.metadata;
     if (meta?.ane_events > 0) {
       pills.push(`ANE ops: <b>${meta.ane_events} (${meta.ane_total_ms.toFixed(2)} ms)</b>`);
@@ -1455,12 +1774,27 @@
         continue;
       }
       const k = baseOpName(e.name);
-      const cur = byName.get(k) || { n: 0, dur: 0, cat: e.cat };
+      const cur = byName.get(k) || { n: 0, dur: 0, cat: e.cat, flops: 0, bytes: 0, costDur: 0, cost: null, hw: {}, hwDur: 0 };
+      const hc = e.args?.hw_counters;
+      if (hc) {
+        cur.hwDur += e.dur || 0;
+        for (const col of HW_COUNTER_COLUMNS) if (hc[col.name] != null) cur.hw[col.name] = (cur.hw[col.name] || 0) + hc[col.name] * (e.dur || 0);
+      }
       cur.n += 1;
       cur.dur += e.dur || 0;
+      if (e._cost) {
+        cur.cost = cur.cost || e._cost;
+        cur.flops += e._cost.flops || 0;
+        cur.bytes += e._cost.bytes || 0;
+        cur.costDur += e.dur || 0;
+      }
       byName.set(k, cur);
       totalUs += e.dur || 0;
     }
+    const hasCost = Array.from(byName.values()).some((st) => st.cost);
+    const hw = state.traces[state.currentKey]?.parsed?.util?.hw || null;
+    const hwInfo = hwCounterInfo(state.currentKey) || {};
+    const hwCols = HW_COUNTER_COLUMNS.filter((c) => hwInfo[c.name]);
     const rows = Array.from(byName.entries())
       .sort((a, b) => b[1].dur - a[1].dur)
       .slice(0, 30);
@@ -1469,19 +1803,39 @@
     document.getElementById("agg-title").textContent = `${file} — Breakdown`;
     const tbl = document.getElementById("agg-table");
     tbl.innerHTML =
-      `<thead><tr><th>Op / Span</th><th class="num">Count</th><th class="num">Total ms</th><th class="num">Avg µs</th><th class="num">%</th><th class="bar-cell">Share</th></tr></thead><tbody>` +
+      `<thead><tr><th>Op / Span</th><th class="num">Count</th><th class="num">Total ms</th><th class="num">Avg µs</th><th class="num">%</th>` +
+      (hasCost ? `<th class="num" title="Achieved FLOP/s over the op's own peak (metadata.hw.compute[args.peak])">Compute</th><th class="num" title="Modeled memory traffic as % of the DRAM peak. Orange = above 100%: the excess was served by on-chip caches (hover for the rate).">Traffic</th>` : "") +
+      hwCols.map((c) => `<th class="num hwc-col" title="Sampled hardware counter: ${escHtml(c.name)}${c.dram ? " (GB/s as % of the DRAM peak)" : ""}. ${escHtml(hwInfo[c.name]?.description || "")}">${escHtml(c.short)}</th>`).join("") +
+      `<th class="bar-cell">Share</th></tr></thead><tbody>` +
       rows
         .map(([name, st]) => {
           const pct = totalUs > 0 ? (100 * st.dur) / totalUs : 0;
           const col = opColor(name, st.cat);
           const selCls = state.selectedOp === name ? " selected" : "";
           const safe = escHtml(name);
+          let costCells = "";
+          let sub = "";
+          if (hasCost) {
+            const c = st.cost;
+            const s = st.costDur * 1e-6;
+            const cF = c && c.peakVal && s > 0 && c.flops != null ? st.flops / s / c.peakVal : null;
+            costCells =
+              `<td class="num" title="${escHtml(fmtSI(s > 0 ? st.flops / s : null, "FLOP/s"))}">${fmtPct(cF, 0)}</td>` +
+              (() => { const tr = fmtTraffic(c && c.bytes != null && s > 0 ? st.bytes / s : null, hw?.dram_Bps, { short: true });
+                return `<td class="num${tr.over ? " over-peak" : ""}" title="${escHtml(tr.title)}">${escHtml(tr.text)}</td>`; })();
+            if (c) sub = `<div class="op-sub">${escHtml([c.intrinsic, c.dtype].filter(Boolean).join(" · "))}</div>`;
+          }
           return `<tr class="clickable${selCls}" data-op="${safe}">
-            <td>${safe}</td>
+            <td>${safe}${sub}</td>
             <td class="num">${st.n}</td>
             <td class="num">${(st.dur / 1000).toFixed(3)}</td>
             <td class="num">${(st.dur / st.n).toFixed(1)}</td>
-            <td class="num">${pct.toFixed(1)}%</td>
+            <td class="num">${pct.toFixed(1)}%</td>${costCells}${hwCols
+              .map((c) => {
+                const v = st.hwDur > 0 && st.hw[c.name] != null ? st.hw[c.name] / st.hwDur : null;
+                return `<td class="num hwc-col">${escHtml(fmtHwCounter(c.name, v, hwInfo, hw?.dram_Bps, { dram: c.dram }))}</td>`;
+              })
+              .join("")}
             <td class="bar-cell"><div class="bar" style="width:${Math.min(100, pct * 2.2)}%;background:${col}"></div></td>
           </tr>`;
         })
@@ -1493,6 +1847,89 @@
         const op = tr.dataset.op;
         state.selectedOp = state.selectedOp === op ? "" : op;
         renderAgg(state.traces[state.currentKey].parsed.xs);
+        renderAll();
+      };
+    });
+    renderIntrinsics(xs);
+  }
+
+  // ---- Intrinsic Mix: occurrences of each (intrinsic, dtype) across the trace ----
+  function renderIntrinsics(xs) {
+    const card = document.getElementById("intrinsic-card");
+    const tr0 = state.traces[state.currentKey];
+    if (!tr0?.parsed?.util) {
+      card.hidden = true;
+      return;
+    }
+    card.hidden = false;
+    const hw = tr0.parsed.util.hw;
+    const q = state.searchQuery.trim().toLowerCase();
+    const groups = new Map();
+    let totalUs = 0;
+    for (const e of xs) {
+      if (q && !(e.name || "").toLowerCase().includes(q) && !(e.cat || "").toLowerCase().includes(q)) continue;
+      const key = intrinsicKey(e);
+      const g = groups.get(key) || { key, n: 0, dur: 0, ops: new Set(), kernels: new Set(), dtypes: new Map(), flops: 0, bytes: 0, peakSec: 0, peaked: false };
+      g.n += 1;
+      g.dur += e.dur || 0;
+      g.ops.add(baseOpName(e.name));
+      if (e._cost) {
+        if (e._cost.kernel) g.kernels.add(e._cost.kernel);
+        if (e._cost.dtype) g.dtypes.set(e._cost.dtype, (g.dtypes.get(e._cost.dtype) || 0) + 1);
+        g.flops += e._cost.flops || 0;
+        g.bytes += e._cost.bytes || 0;
+        // seconds the work would take at its own unit's peak -> compute % stays defined for mixed units
+        if (e._cost.peakVal && e._cost.flops) { g.peakSec += e._cost.flops / e._cost.peakVal; g.peaked = true; }
+      }
+      groups.set(key, g);
+      totalUs += e.dur || 0;
+    }
+    const rows = Array.from(groups.values()).sort((a, b) => b.dur - a.dur);
+    const tbl = document.getElementById("intrinsic-table");
+    tbl.innerHTML =
+      `<thead><tr><th>Intrinsic</th><th>dtype</th><th class="num" title="Number of dispatches / events">Count</th><th class="num" title="Distinct op names">Ops</th>` +
+      `<th class="num">Total ms</th><th class="num">%</th><th class="num">FLOPs</th><th class="num">Achieved</th><th class="num" title="Achieved over the peak of these events' unit">Compute</th><th class="num" title="Modeled memory traffic as % of the DRAM peak. Orange = above 100%: the excess was served by on-chip caches (hover for the rate).">Traffic</th></tr></thead><tbody>` +
+      rows
+        .map((g) => {
+          const s = g.dur * 1e-6;
+          const intr = g.key === NOT_ANNOTATED ? NOT_ANNOTATED : g.key.split("|")[0];
+          const dt = g.key === NOT_ANNOTATED ? "—"
+            : state.intrinsicByDtype ? g.key.split("|")[1]
+            : Array.from(g.dtypes.entries()).sort((a, b) => b[1] - a[1]).map(([d, c]) => `${d} ×${c}`).join(", ");
+          const rate = s > 0 && g.flops ? g.flops / s : null;
+          const bw = s > 0 && g.bytes ? g.bytes / s : null;
+          const cF = g.peaked && s > 0 ? g.peakSec / s : null;
+          const selCls = state.selectedIntrinsic === g.key ? " selected" : "";
+          const opsList = Array.from(g.ops).slice(0, 30).join(", ");
+          const kList = Array.from(g.kernels).slice(0, 12).join(", ");
+          return `<tr class="clickable${selCls}" data-key="${escHtml(g.key)}" title="${escHtml((kList ? "kernels: " + kList + "\n" : "") + "ops: " + opsList)}">
+            <td>${escHtml(intr)}</td>
+            <td>${escHtml(dt)}</td>
+            <td class="num">${g.n}</td>
+            <td class="num">${g.ops.size}</td>
+            <td class="num">${(g.dur / 1000).toFixed(2)}</td>
+            <td class="num">${totalUs > 0 ? ((100 * g.dur) / totalUs).toFixed(1) : "0.0"}%</td>
+            <td class="num">${g.flops ? fmtSI(g.flops, "", 2) : "—"}</td>
+            <td class="num">${fmtSI(rate, "FLOP/s", 1)}</td>
+            <td class="num">${fmtPct(cF, 0)}</td>
+            ${(() => { const tr = fmtTraffic(bw, hw?.dram_Bps, { short: true }); return `<td class="num${tr.over ? " over-peak" : ""}" title="${escHtml(tr.title)}">${escHtml(tr.text)}</td>`; })()}
+          </tr>`;
+        })
+        .join("") +
+      `</tbody>`;
+    const grp = document.getElementById("intrinsic-group");
+    grp.value = state.intrinsicByDtype ? "dtype" : "intrinsic";
+    grp.onchange = () => {
+      state.intrinsicByDtype = grp.value === "dtype";
+      state.selectedIntrinsic = "";
+      renderIntrinsics(state.traces[state.currentKey].parsed.xs);
+      renderAll();
+    };
+    tbl.querySelectorAll("tbody tr").forEach((tr) => {
+      tr.onclick = () => {
+        const k = tr.dataset.key;
+        state.selectedIntrinsic = state.selectedIntrinsic === k ? "" : k;
+        renderIntrinsics(state.traces[state.currentKey].parsed.xs);
         renderAll();
       };
     });
@@ -1531,6 +1968,7 @@
     state.mode = "single";
     state.currentKey = key;
     state.selectedOp = "";
+    state.selectedIntrinsic = "";
     state.selectedEvent = null;
     state.bubbleCursor = -1;
     browserPanel.hidden = true;
@@ -2101,7 +2539,12 @@
     const W = cvIsa.parentElement.clientWidth;
     if (W <= 0) return;
 
-    const pipeOrder = (kernel.pipe_order || []).filter((p) => (block.pipe_counts?.[p] || 0) > 0);
+    // Always display every engine lane in kernel.pipe_order (even with 0 instructions in this block)
+    // so lanes stay vertically consistent across blocks and before/after comparisons.
+    const pipeOrder = [...(kernel.pipe_order || [])];
+    for (const ins of sched.instructions) {
+      if (ins.pipe && !pipeOrder.includes(ins.pipe)) pipeOrder.push(ins.pipe);
+    }
     const pipeColors = kernel.pipe_colors || {};
     const leftPad = 152;
     const rightPad = 16;
@@ -2179,16 +2622,20 @@
       }
     }
 
-    // Lanes
-    laneLayout.forEach(({ pipe, y, h, packed }, li) => {
+    // Lanes (always render all engine lanes; dim idle lanes with 0 instructions)
+    laneLayout.forEach(({ pipe, y, h, list, packed }, li) => {
+      const empty = list.length === 0;
       ctx.fillStyle = li % 2 === 0 ? cssVar("--lane-even") : cssVar("--lane-odd");
       ctx.fillRect(0, y, W, h);
+      ctx.save();
+      if (empty) ctx.globalAlpha = 0.45;
       ctx.fillStyle = pipeColors[pipe] || "#586e75";
       ctx.fillRect(4, y + 6, 4, h - 12);
-      ctx.fillStyle = cssVar("--fg-strong");
+      ctx.fillStyle = empty ? cssVar("--fg") : cssVar("--fg-strong");
       ctx.font = "11px ui-monospace, monospace";
-      const lbl = packed.numRows > 1 ? `${pipe} (×${packed.numRows})` : pipe;
+      const lbl = empty ? `${pipe} (0)` : (packed.numRows > 1 ? `${pipe} (×${packed.numRows})` : pipe);
       ctx.fillText(lbl, 13, y + h / 2 + 4);
+      ctx.restore();
     });
 
     // Multi-SIMDgroup "All Warps Stalled" vertical red bands!
@@ -2568,7 +3015,7 @@
     if (mx < 0 || my < 0 || mx > r.width || my > r.height) return null;
     for (let i = rects.length - 1; i >= 0; i--) {
       const b = rects[i];
-      if (mx >= b.x && mx <= b.x + b.w && my >= b.y && my <= b.y + b.h) return b;
+      if (mx >= b.x && mx <= b.x + b.w && my >= b.y && my <= b.y + b.h) return b.probe ? b.probe(mx) : b;
     }
     return null;
   }
@@ -2758,7 +3205,19 @@
       hit = findHitIn(cv, state.singleView.rects, ev.clientX, ev.clientY);
     }
 
-    if (hit && hit.gap) {
+    if (hit && hit.util) {
+      tip.style.display = "block";
+      tip.style.left = Math.min(window.innerWidth - 490, ev.clientX + 14) + "px";
+      tip.style.top = ev.clientY + 14 + "px";
+      const e = hit.e;
+      const ec = e?._cost;
+      tip.textContent =
+        `${hit.row === "b" ? "MEMORY TRAFFIC" : "GPU COMPUTE"} @ ${((hit.t - hit.minT) / 1000).toFixed(3)} ms\n` +
+        `compute: ${fmtPct(hit.c)} of peak\nmemory traffic: ${fmtTraffic(hit.b * hit.dram, hit.dram).text}` +
+        `\npixel avg (${hit.pxUs.toFixed(1)} µs): compute ${fmtPct(hit.avgC)} · traffic ${fmtTraffic(hit.avgB * hit.dram, hit.dram, { short: true }).text}` +
+        (e ? `\nrunning: ${e.name}` + (ec ? `\n  ${ec.intrinsic || "?"} · ${ec.dtype || "?"} · ${fmtSI(ec.rate, "FLOP/s")} · ${fmtSI(ec.bw, "B/s")}` : "") : "\n(GPU idle)") +
+        (e ? `\n(click to inspect this op)` : "");
+    } else if (hit && hit.gap) {
       const g = hit.gap;
       tip.style.display = "block";
       tip.style.left = Math.min(window.innerWidth - 490, ev.clientX + 14) + "px";
@@ -2779,6 +3238,15 @@
       if (e.args?.start_latency_us != null) extra.push(`gpu_sched_lat: ${e.args.start_latency_us} µs`);
       if (bub) extra.push(`preceding bubble: ${(bub.gap_us / 1000).toFixed(3)} ms → ${bub.root_cause}`);
       if (e.args?.pipeline) extra.push(`pipeline: ${e.args.pipeline}`);
+      if (e._cost) {
+        const c = e._cost;
+        if (c.kernel) extra.push(`kernel: ${c.kernel}`);
+        extra.push(`intrinsic: ${c.intrinsic || "—"}  ·  dtype: ${c.dtype || "—"}`);
+        extra.push(
+          `compute: ${fmtSI(c.flops, "FLOP")} → ${fmtSI(c.rate, "FLOP/s")} (${fmtPct(c.cFrac)} of ${c.peakKey || "peak"})`
+        );
+        extra.push(`memory traffic: ${fmtSI(c.bytes, "B")} → ${fmtTraffic(c.bw, c.dramBps).text}`);
+      }
       tip.textContent =
         `${e.name}\ncat: ${e.cat || "—"}\nstart: ${((e.ts - hit.minT) / 1000).toFixed(3)} ms\n` +
         `dur: ${(e.dur / 1000).toFixed(3)} ms (${(e.dur || 0).toFixed(1)} µs)` +
@@ -2831,6 +3299,10 @@
     state.splitSubsystems = chkSubsystems.checked;
     renderAll();
   });
+  chkUtil.addEventListener("change", () => {
+    state.showUtil = chkUtil.checked;
+    renderAll();
+  });
   chkLock.addEventListener("change", () => {
     state.lockSync = chkLock.checked;
   });
@@ -2840,7 +3312,7 @@
       renderAgg(state.traces[state.currentKey].parsed.xs);
     }
     renderAll();
-  });
+  });  // renderAgg also refreshes the Intrinsic Mix table
 
   // ISA Controls
   isaBlockSelect.addEventListener("change", () => {

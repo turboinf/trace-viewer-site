@@ -103,6 +103,9 @@
     <label class="chk-pill" title="Draw causal dependency arrows on the timeline for the selected event">
       <input id="chk-deps" type="checkbox" checked /> Dep arrows
     </label>
+    <label class="chk-pill" title="Plot instantaneous GPU compute utilization (each running op's achieved FLOP/s over its own unit's peak) and modeled memory traffic in GB/s (orange = above the DRAM peak, i.e. served by on-chip caches) as two rows above the lanes. Needs events annotated with args.flops/bytes and metadata.hw (./viewer annotate-cost).">
+      <input id="chk-util" type="checkbox" checked /> Util plot
+    </label>
     <label class="chk-pill" title="Split GPU op lane into functional subsystem lanes (HC, Pack, MatMul/NAX, GDN, Attn, MoE, PLE/LM) to visualize stage pipelining">
       <input id="chk-subsystems" type="checkbox" /> Subsystem lanes
     </label>
@@ -166,6 +169,9 @@
       </div>
     </div>
 
+    <div id="insp-cost" class="insp-cost" hidden></div>
+    <div id="insp-hwc" class="insp-cost insp-hwc" hidden></div>
+
     <div id="insp-bubble-box" class="insp-bubble-box" hidden>
       <div class="insp-bubble-top">
         <span class="insp-cause-badge" id="insp-cause-badge"></span>
@@ -210,6 +216,20 @@
         <span class="hint">Click a row to highlight on timeline</span>
       </div>
       <table id="agg-table"></table>
+    </div>
+    <div class="card" id="intrinsic-card" hidden>
+      <div class="card-head">
+        <h2>Intrinsic Mix</h2>
+        <label class="chk-pill" title="Group dispatches by intrinsic alone, or by intrinsic and operand dtype">
+          Group:
+          <select id="intrinsic-group">
+            <option value="dtype" selected>intrinsic · dtype</option>
+            <option value="intrinsic">intrinsic</option>
+          </select>
+        </label>
+        <span class="hint">Dispatch count per hardware intrinsic · click to highlight · hover for kernels/ops</span>
+      </div>
+      <table id="intrinsic-table"></table>
     </div>
     <div class="card" id="profile-card" hidden>
       <h2 id="profile-title">Profile Summary</h2>
