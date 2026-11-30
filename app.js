@@ -2432,7 +2432,9 @@
       const opt = document.createElement("option");
       opt.value = String(i);
       const loopTag = b.is_loop ? " ↻ LOOP" : "";
-      opt.textContent = `Block ${b.name}${loopTag} — ${b.inst_count} insts · ${b.total_cycles} cyc (${b.stall_cycles} stall)`;
+      const locTag = b.src_loc ? ` [${b.src_loc}]` : "";
+      const hintTag = b.src_hint ? ` · ${b.src_hint}` : "";
+      opt.textContent = `Block ${b.name}${locTag}${loopTag} — ${b.inst_count} insts · ${b.total_cycles} cyc (${b.stall_cycles} stall)${hintTag}`;
       if (i === state.isaBlockIdx) opt.selected = true;
       isaBlockSelect.appendChild(opt);
     });
@@ -2468,8 +2470,9 @@
     state.isaSelectedInstId = bestStall && bestStall.stall_cyc > 0 ? bestStall.id : sched.instructions[0]?.id || null;
 
     // KPI pills
+    const blkLocTag = block.src_loc ? ` (${block.src_loc})` : "";
     const pills = [
-      `Block: <b>${escHtml(block.name)}${block.is_loop ? " (↻ loop)" : ""}</b>`,
+      `Block: <b>${escHtml(block.name)}${escHtml(blkLocTag)}${block.is_loop ? " ↻" : ""}</b>`,
       `Scheduled Insts: <b>${sched.instructions.length}</b> (${block.inst_count} × ${sched.numIters}it × ${sched.numWarps}SG)`,
       `Makespan: <b>${sched.total_cycles} cyc</b>`,
     ];
@@ -2509,8 +2512,10 @@
         )
         .join("");
 
+    const titleLoc = block.src_loc ? ` [${block.src_loc}]` : "";
+    const titleHint = block.src_hint ? ` — ${block.src_hint}` : "";
     document.getElementById("isa-block-title").textContent =
-      `Block ${block.name}${block.is_loop ? " (Loop)" : ""} · ${sched.numIters} iter${sched.numIters > 1 ? "s" : ""} × ${sched.numWarps} SIMDgroup${sched.numWarps > 1 ? "s" : ""}` +
+      `Block ${block.name}${titleLoc}${block.is_loop ? " (Loop)" : ""}${titleHint} · ${sched.numIters} iter${sched.numIters > 1 ? "s" : ""} × ${sched.numWarps} SIMDgroup${sched.numWarps > 1 ? "s" : ""}` +
       (sched.numWarps > 1 ? " · red vertical bands = all warps stalled" : " · purple arrows = loop-carried phi deps");
 
     renderIsaArgs(kernel, block);
@@ -2817,6 +2822,7 @@
     document.getElementById("isa-insp-short").textContent = `${ctxTag}#${ins.baseIdx ?? ins.idx}  ${ins.short}`;
     const meta = [
       `Pipe: ${ins.pipe} (${ins.tag})`,
+      ins.src_file && ins.src_line ? `Source: ${ins.src_file}:${ins.src_line}` : null,
       `Issue: cyc ${ins.issue_cyc} → ${ins.end_cyc} (lat ${ins.lat_cyc}c)`,
       ins.stall_cyc > 0 ? `STALLED ${ins.stall_cyc} cycles waiting on ${ins.blocker_reg || "producer"}` : "No stall",
       ins.buffer ? `Buffer: [${ins.buffer}]` : null,
