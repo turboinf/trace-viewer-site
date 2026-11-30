@@ -1,0 +1,339 @@
+<!doctype html>
+<html lang="en" data-theme="light">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Trace Viewer</title>
+<link rel="stylesheet" href="style.css" />
+</head>
+<body>
+<header class="topbar">
+  <div>
+    <h1>Trace Viewer</h1>
+    <div class="sub">GPU timelines, Bubble Root-Cause Dependencies, Before/After Compare &amp; Metal/MLX Kernel ISA · Click any event or red gap to see what it waited for · Wheel = zoom · Drag = pan · Drop JSON</div>
+  </div>
+  <div class="topbar-actions">
+    <button id="btn-profiles" class="btn btn-accent" hidden title="Browse all team profiles stored in Git LFS">Profiles</button>
+    <button id="btn-share" class="btn" hidden title="Copy a direct link to the currently open trace or comparison">Copy Link</button>
+    <button id="btn-lock" class="btn" hidden title="Forget saved passphrase and lock viewer">Lock</button>
+    <label class="btn" title="Load local trace, profile, perf_story, or kernel_isa JSON / .json.gz files">
+      + Open JSON
+      <input id="file-input" type="file" accept=".json,.gz,application/json,application/gzip" multiple hidden />
+    </label>
+    <button id="btn-theme" class="btn" title="Toggle Solarized Light / Dark">Dark</button>
+  </div>
+</header>
+
+<!-- Hosted Profile Browser (auto-enabled when data/site_config.json is present) -->
+<section class="browser-panel" id="browser-panel" hidden>
+  <div class="browser-head">
+    <div>
+      <div class="browser-kicker">TEAM PROFILE ARCHIVE (GIT LFS)</div>
+      <h2 class="browser-title" id="browser-title">Stored Profiles</h2>
+    </div>
+    <div class="browser-head-actions">
+      <input id="browser-search" type="search" placeholder="Search title, author, tag, hardware …" />
+      <button id="btn-browser-compare" class="btn btn-accent" hidden>Compare Selected (2)</button>
+      <button id="btn-browser-close" class="btn">Hide</button>
+    </div>
+  </div>
+  <div class="browser-tags" id="browser-tags"></div>
+  <div class="browser-table-wrap">
+    <table class="browser-table" id="browser-table"></table>
+  </div>
+</section>
+
+<div class="tabs" id="tabs"></div>
+
+<!-- Code-to-Profile Attribution Story (auto-shown when a perf_story JSON is loaded) -->
+<section class="story-section" id="story-section" hidden>
+  <div class="story-header">
+    <div>
+      <div class="story-kicker">CODE ↔ PROFILE ATTRIBUTION MAP</div>
+      <h2 id="story-title" class="story-title"></h2>
+      <div id="story-meta" class="story-meta"></div>
+    </div>
+    <div class="story-nav">
+      <button id="btn-story-prev" class="btn">← Prev change</button>
+      <span id="story-counter" class="story-counter"></span>
+      <button id="btn-story-next" class="btn btn-accent">Next change →</button>
+      <button id="btn-story-toggle" class="btn">Hide code map</button>
+    </div>
+  </div>
+  <div class="story-pills" id="story-pills"></div>
+  <div class="story-body" id="story-body">
+    <div class="story-col story-code-col">
+      <div class="story-col-head">
+        <span id="story-file" class="code-file-pill"></span>
+        <span id="story-switch" class="code-switch-pill"></span>
+      </div>
+      <pre id="story-diff" class="diff-block"></pre>
+    </div>
+    <div class="story-col story-effect-col">
+      <div class="story-effect-block">
+        <div class="story-subhead">Why this change helps</div>
+        <p id="story-why" class="story-why"></p>
+      </div>
+      <div class="story-effect-block">
+        <div class="story-subhead">Isolated ablation impact</div>
+        <div id="story-ablation" class="ablation-chips"></div>
+      </div>
+      <div class="story-effect-block story-evidence-box">
+        <div class="story-subhead">Where to see it in the profile below</div>
+        <p id="story-lookfor" class="story-lookfor"></p>
+        <button id="btn-story-jump" class="btn btn-accent">Focus timeline on this effect ↓</button>
+      </div>
+    </div>
+  </div>
+</section>
+
+<!-- Timeline Modes Wrapper (Single + Compare) -->
+<div id="timeline-section">
+  <section class="compare-kpis" id="compare-kpis" hidden></section>
+  <div class="evidence-banner" id="evidence-banner" hidden></div>
+  <section class="stats-bar" id="stats-bar"></section>
+
+  <div class="controls">
+    <button id="btn-reset" class="btn">Reset (R)</button>
+    <button id="btn-zoom-in" class="btn">Zoom +</button>
+    <button id="btn-zoom-out" class="btn">Zoom −</button>
+    <button id="btn-zoom-mtp" class="btn btn-accent" hidden title="Center both timelines on a representative MTP verify gap at identical 80 ms scale">Zoom to 80 ms MTP gap</button>
+    <button id="btn-next-bubble" class="btn" title="Jump to and inspect the next GPU idle bubble">Next Bubble →</button>
+    <label class="chk-pill" title="Highlight GPU idle gaps >= 0.15 ms in red on GPU lanes">
+      <input id="chk-gaps" type="checkbox" checked /> Idle gaps
+    </label>
+    <label class="chk-pill" title="Draw causal dependency arrows on the timeline for the selected event">
+      <input id="chk-deps" type="checkbox" checked /> Dep arrows
+    </label>
+    <label class="chk-pill" title="Split GPU op lane into functional subsystem lanes (HC, Pack, MatMul/NAX, GDN, Attn, MoE, PLE/LM) to visualize stage pipelining">
+      <input id="chk-subsystems" type="checkbox" /> Subsystem lanes
+    </label>
+    <label class="chk-pill" id="lbl-lock-sync" hidden title="Keep Baseline and Optimized timelines locked to the same time scale & pan">
+      <input id="chk-lock" type="checkbox" checked /> Lock zoom/pan
+    </label>
+    <input id="search-input" type="search" placeholder="Filter / highlight op (/) …" />
+    <span id="view-info" class="view-info"></span>
+    <div class="legend">
+      <span class="leg-item"><span class="swatch" style="background:#dc322f"></span>Idle Gap / Blocker</span>
+      <span class="leg-item"><span class="swatch" style="background:#6c71c4"></span>GPU / bstep</span>
+      <span class="leg-item"><span class="swatch" style="background:#b58900"></span>MTP / Commit</span>
+      <span class="leg-item"><span class="swatch" style="background:#268bd2"></span>GDN / Sched</span>
+      <span class="leg-item"><span class="swatch" style="background:#cb4b16"></span>MoE / RAW</span>
+      <span class="leg-item"><span class="swatch" style="background:#2aa198"></span>Attn / Driver</span>
+      <span class="leg-item"><span class="swatch" style="background:#859900"></span>ANE / HC</span>
+      <span class="leg-item"><span class="swatch" style="background:#d33682"></span>PLE / MTLEvent</span>
+    </div>
+  </div>
+
+  <!-- Single-trace view -->
+  <div id="timeline-wrap">
+    <canvas id="cv" height="280"></canvas>
+    <div id="empty-state" class="empty-state" hidden>
+      Drop Chrome/Perfetto, Causal Metal, or Kernel ISA <code>.json</code> files here or click <b>+ Open JSON</b>.
+    </div>
+  </div>
+
+  <!-- Paired Before vs After view -->
+  <div id="compare-wrap" hidden>
+    <div class="pane">
+      <div class="pane-head pane-base">
+        <span class="pane-badge badge-base">BEFORE · BASELINE</span>
+        <span id="cmp-title-a" class="pane-title"></span>
+        <span id="cmp-stats-a" class="pane-stats"></span>
+      </div>
+      <canvas id="cv-a" height="210"></canvas>
+    </div>
+    <div class="pane">
+      <div class="pane-head pane-opt">
+        <span class="pane-badge badge-opt">AFTER · OPTIMIZED</span>
+        <span id="cmp-title-b" class="pane-title"></span>
+        <span id="cmp-stats-b" class="pane-stats"></span>
+      </div>
+      <canvas id="cv-b" height="210"></canvas>
+    </div>
+  </div>
+
+  <!-- Selected Event & Bubble Root-Cause Inspector -->
+  <section class="inspector-panel" id="inspector-panel" hidden>
+    <div class="insp-head">
+      <div>
+        <div class="insp-kicker" id="insp-kicker">SELECTED EVENT &amp; CAUSAL DEPENDENCIES</div>
+        <h2 class="insp-title" id="insp-title"></h2>
+        <div class="insp-meta" id="insp-meta"></div>
+      </div>
+      <div class="insp-actions">
+        <button id="btn-insp-blocker" class="btn" hidden>← Walk to Blocker</button>
+        <button id="btn-insp-focus" class="btn btn-accent">Zoom to Event</button>
+        <button id="btn-insp-close" class="btn">×</button>
+      </div>
+    </div>
+
+    <div id="insp-bubble-box" class="insp-bubble-box" hidden>
+      <div class="insp-bubble-top">
+        <span class="insp-cause-badge" id="insp-cause-badge"></span>
+        <span class="insp-gap-pill" id="insp-gap-pill"></span>
+        <span class="insp-exact-pill" id="insp-exact-pill"></span>
+      </div>
+      <p class="insp-diag" id="insp-diag"></p>
+      <div class="breakdown-bar" id="insp-breakdown-bar"></div>
+      <div class="breakdown-legend" id="insp-breakdown-legend"></div>
+    </div>
+
+    <div id="insp-chain-wrap" class="insp-section" hidden>
+      <div class="story-subhead">Causal Wait Chain (click any node to inspect &amp; jump)</div>
+      <div class="chain-row" id="insp-chain"></div>
+    </div>
+
+    <div class="insp-deps-grid" id="insp-deps-grid">
+      <div class="insp-dep-col">
+        <div class="story-subhead">Waiting On (Upstream Blockers)</div>
+        <div id="insp-up-list" class="dep-list"></div>
+      </div>
+      <div class="insp-dep-col">
+        <div class="story-subhead">Feeds / Unblocks (Downstream Dependents)</div>
+        <div id="insp-down-list" class="dep-list"></div>
+      </div>
+    </div>
+  </section>
+
+  <!-- Compare-mode gap comparison card -->
+  <div class="card compare-table-card" id="compare-table-card" hidden>
+    <div class="card-head">
+      <h2 id="cmp-table-title">GPU Idle Transition Gaps — Baseline vs Optimized</h2>
+      <span class="hint">Click any transition row to zoom both timelines onto a matching 80 ms window</span>
+    </div>
+    <table id="cmp-gap-table"></table>
+  </div>
+
+  <div class="grid" id="single-grid">
+    <div class="card">
+      <div class="card-head">
+        <h2 id="agg-title">Operation Breakdown</h2>
+        <span class="hint">Click a row to highlight on timeline</span>
+      </div>
+      <table id="agg-table"></table>
+    </div>
+    <div class="card" id="profile-card" hidden>
+      <h2 id="profile-title">Profile Summary</h2>
+      <div id="profile-body"></div>
+    </div>
+  </div>
+</div>
+
+<!-- Kernel ISA Per-Instruction Latency & SSA Dependency View -->
+<section id="isa-section" hidden>
+  <div class="isa-header card">
+    <div class="isa-head-row">
+      <div>
+        <div class="story-kicker">METAL / MLX AIR64 INSTRUCTION LATENCY &amp; SSA DEPENDENCY GRAPH</div>
+        <h2 id="isa-kernel-name" class="isa-title"></h2>
+        <div id="isa-meta" class="story-meta"></div>
+      </div>
+      <div class="isa-head-controls">
+        <label class="chk-pill">
+          Basic Block:
+          <select id="isa-block-select"></select>
+        </label>
+        <label class="chk-pill" title="Unroll loop body across multiple consecutive iterations to visualize cross-iteration software pipelining & Initiation Interval (II)">
+          Loop Iters:
+          <select id="isa-iters-select">
+            <option value="1" selected>1 iter</option>
+            <option value="2">2 iters</option>
+            <option value="3">3 iters</option>
+            <option value="4">4 iters</option>
+          </select>
+        </label>
+        <label class="chk-pill" title="Simulate concurrent SIMDgroups (warps) sharing one Apple GPU core to visualize hardware latency hiding across memory stalls">
+          SIMDgroups:
+          <select id="isa-warps-select">
+            <option value="1" selected>1 SG (single warp)</option>
+            <option value="2">2 SGs</option>
+            <option value="4">4 SGs</option>
+            <option value="8">8 SGs</option>
+          </select>
+        </label>
+        <label class="chk-pill" title="Show SSA, memory-barrier &amp; loop-carried dependency arrows for the selected instruction">
+          <input id="chk-isa-deps" type="checkbox" checked /> SSA arrows
+        </label>
+        <label class="chk-pill" title="Highlight block critical-path instructions">
+          <input id="chk-isa-cp" type="checkbox" checked /> Critical path
+        </label>
+        <button id="btn-isa-reset" class="btn">Reset Zoom</button>
+      </div>
+    </div>
+    <div id="isa-kpis" class="stats-bar" style="margin-top:8px;margin-bottom:6px"></div>
+    <div id="isa-pipe-util" class="pipe-util-bar" hidden></div>
+    <div id="isa-args" class="isa-args-bar"></div>
+  </div>
+
+  <div class="pane" style="margin-top:10px">
+    <div class="pane-head">
+      <span class="pane-badge badge-isa">PER-INSTRUCTION CYCLE TIMELINE</span>
+      <span id="isa-block-title" class="pane-title"></span>
+      <span id="isa-view-info" class="pane-stats"></span>
+    </div>
+    <canvas id="cv-isa" height="320"></canvas>
+  </div>
+
+  <!-- Selected Instruction SSA Dependency Inspector -->
+  <section class="inspector-panel" id="isa-inspector" hidden>
+    <div class="insp-head">
+      <div>
+        <div class="insp-kicker">SELECTED AIR64 INSTRUCTION</div>
+        <h2 class="insp-title" id="isa-insp-short"></h2>
+        <div class="insp-meta" id="isa-insp-meta"></div>
+      </div>
+      <div class="insp-actions">
+        <button id="btn-isa-blocker" class="btn" hidden>← Jump to Blocker</button>
+        <button id="btn-isa-close" class="btn">×</button>
+      </div>
+    </div>
+    <pre id="isa-insp-asm" class="isa-asm-box"></pre>
+    <div class="insp-deps-grid">
+      <div class="insp-dep-col">
+        <div class="story-subhead">Waiting On (SSA / Memory Producers)</div>
+        <div id="isa-insp-up" class="dep-list"></div>
+      </div>
+      <div class="insp-dep-col">
+        <div class="story-subhead">Feeds Into (Downstream Consumers)</div>
+        <div id="isa-insp-down" class="dep-list"></div>
+      </div>
+    </div>
+  </section>
+
+  <div class="card" style="margin-top:12px">
+    <div class="card-head">
+      <h2 id="isa-table-title">AIR64 Assembly Listing</h2>
+      <span class="hint">Click any instruction row to highlight it on the cycle timeline and trace its exact SSA blockers</span>
+    </div>
+    <div class="isa-table-wrap">
+      <table id="isa-table"></table>
+    </div>
+  </div>
+</section>
+
+<div id="tooltip"></div>
+<div id="drop-overlay" class="drop-overlay" hidden>Drop .json or .json.gz trace / kernel_isa files to load</div>
+
+<!-- Passphrase Unlock Modal for AES-256-GCM encrypted GitHub Pages archive -->
+<div id="unlock-backdrop" class="unlock-backdrop" hidden>
+  <form id="unlock-form" class="unlock-card">
+    <div class="browser-kicker">ENCRYPTED PROFILE ARCHIVE · AES-256-GCM</div>
+    <h2 id="unlock-title" class="unlock-title">Unlock Team Profiles</h2>
+    <p class="unlock-sub">Profiles are decrypted locally in your browser via WebCrypto. The passphrase never leaves this device.</p>
+    <input id="unlock-input" type="password" autocomplete="current-password" placeholder="Enter team passphrase …" required />
+    <label class="unlock-remember">
+      <input id="unlock-remember" type="checkbox" checked /> Remember passphrase in this browser
+    </label>
+    <div id="unlock-error" class="unlock-error" hidden></div>
+    <div class="unlock-actions">
+      <button type="submit" id="btn-unlock-submit" class="btn btn-accent">Unlock</button>
+      <button type="button" id="btn-unlock-cancel" class="btn">Use Local JSON Only</button>
+    </div>
+  </form>
+</div>
+
+<script id="embedded-data" type="application/json">null</script>
+<script src="app.js"></script>
+</body>
+</html>
