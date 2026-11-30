@@ -8,8 +8,8 @@
     story: null,         // optional perf_story JSON mapping code changes -> profile evidence
     storyIdx: 0,
     storyCollapsed: false,
-    pairs: [],           // [{ id, name, baseKey, optKey }]
-    mode: "single",      // "single" | "compare" | "isa"
+    pairs: [],           // [{ id, name, baseKey, optKey, shareQuery? }]
+    mode: "single",      // "profiles" | "single" | "compare" | "isa"
     currentKey: null,
     currentPair: null,
     currentKernelKey: null,
@@ -73,6 +73,9 @@
   const isaItersSelect = document.getElementById("isa-iters-select");
   const isaWarpsSelect = document.getElementById("isa-warps-select");
   const isaPipeUtil = document.getElementById("isa-pipe-util");
+  const isaArgsDrawer = document.getElementById("isa-args-drawer");
+  const isaArgsSummary = document.getElementById("isa-args-summary");
+  const isaArgsEl = document.getElementById("isa-args");
   const chkIsaDeps = document.getElementById("chk-isa-deps");
   const chkIsaCp = document.getElementById("chk-isa-cp");
   const isaInspector = document.getElementById("isa-inspector");
@@ -437,42 +440,126 @@
     state.pairs = pairs;
   }
 
+  function closeTab(kind, key) {
+    let wasActive = false;
+    if (kind === "pair") {
+      wasActive = state.mode === "compare" && state.currentPair?.id === key;
+      state.pairs = state.pairs.filter((p) => p.id !== key);
+      if (wasActive) state.currentPair = null;
+    } else if (kind === "trace") {
+      wasActive = state.mode === "single" && state.currentKey === key;
+      const pid = state.traces[key]?.profileId;
+      delete state.traces[key];
+      if (pid) remote.loadedIds.delete(pid);
+      state.pairs = state.pairs.filter((p) => p.baseKey !== key && p.optKey !== key);
+      if (wasActive) state.currentKey = null;
+    } else if (kind === "kernel") {
+      wasActive = state.mode === "isa" && state.currentKernelKey === key;
+      const pid = state.kernels[key]?.profileId;
+      delete state.kernels[key];
+      if (pid) remote.loadedIds.delete(pid);
+      if (wasActive) state.currentKernelKey = null;
+    }
+
+    if (wasActive) {
+      if (state.pairs.length) {
+        selectPair(state.pairs[0].id);
+      } else if (Object.keys(state.traces).length) {
+        selectTrace(Object.keys(state.traces)[0]);
+      } else if (Object.keys(state.kernels).length) {
+        selectKernel(Object.keys(state.kernels)[0]);
+      } else if (remote.manifest) {
+        selectProfilesPage({ updateUrl: true });
+      } else {
+        state.mode = "single";
+        isaSection.hidden = true;
+        timelineSection.hidden = false;
+        emptyState.hidden = false;
+        cv.hidden = true;
+        rebuildTabs();
+      }
+    } else {
+      rebuildTabs();
+      if (remote.manifest) renderBrowserTable();
+    }
+  }
+
   function rebuildTabs() {
     tabsEl.innerHTML = "";
+    const traceKeys = Object.keys(state.traces);
+    const kernelKeys = Object.keys(state.kernels);
+    const openCount = state.pairs.length + traceKeys.length + kernelKeys.length;
+    const allowClose = Boolean(remote.manifest) || openCount > 1;
+
+    if (remote.manifest) {
+      const count = (remote.manifest.profiles || []).length;
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "tab tab-profiles" + (state.mode === "profiles" ? " active" : "");
+      btn.innerHTML = `<span>Profiles</span><span class="tab-count">${count}</span>`;
+      btn.title = "Browse all team profiles stored in Git LFS";
+      btn.onclick = () => selectProfilesPage({ updateUrl: true });
+      tabsEl.appendChild(btn);
+      if (openCount > 0) {
+        const sep = document.createElement("span");
+        sep.className = "tab-sep";
+        tabsEl.appendChild(sep);
+      }
+    }
+
+    const addCloseBtn = (btn, kind, key) => {
+      if (!allowClose) return;
+      const x = document.createElement("span");
+      x.className = "tab-close";
+      x.textContent = "×";
+      x.title = "Close tab";
+      x.onclick = (ev) => {
+        ev.stopPropagation();
+        closeTab(kind, key);
+      };
+      btn.appendChild(x);
+    };
+
     for (const pair of state.pairs) {
       const btn = document.createElement("button");
+      btn.type = "button";
       const active = state.mode === "compare" && state.currentPair?.id === pair.id;
       btn.className = "tab tab-cmp" + (active ? " active" : "");
-      btn.textContent = `Compare: ${pair.name}`;
+      btn.innerHTML = `<span class="tab-kind">CMP</span><span>${escHtml(pair.name)}</span>`;
       btn.onclick = () => selectPair(pair.id);
+      addCloseBtn(btn, "pair", pair.id);
       tabsEl.appendChild(btn);
     }
-    if (state.pairs.length && Object.keys(state.traces).length) {
+    if (state.pairs.length && traceKeys.length) {
       const sep = document.createElement("span");
       sep.className = "tab-sep";
       tabsEl.appendChild(sep);
     }
-    for (const k of Object.keys(state.traces)) {
+    for (const k of traceKeys) {
       const btn = document.createElement("button");
+      btn.type = "button";
       const active = state.mode === "single" && state.currentKey === k;
       btn.className = "tab" + (active ? " active" : "");
-      btn.textContent = state.traces[k].title;
+      btn.innerHTML = `<span>${escHtml(state.traces[k].title)}</span>`;
       btn.onclick = () => selectTrace(k);
+      addCloseBtn(btn, "trace", k);
       tabsEl.appendChild(btn);
     }
-    const kernelKeys = Object.keys(state.kernels);
-    if (kernelKeys.length && (state.pairs.length || Object.keys(state.traces).length)) {
+    if (kernelKeys.length && (state.pairs.length || traceKeys.length)) {
       const sep = document.createElement("span");
       sep.className = "tab-sep";
       tabsEl.appendChild(sep);
     }
     for (const k of kernelKeys) {
       const btn = document.createElement("button");
+      btn.type = "button";
       const active = state.mode === "isa" && state.currentKernelKey === k;
       btn.className = "tab tab-isa" + (active ? " active" : "");
-      btn.textContent = state.kernels[k].title;
+      const label = state.kernels[k].title.replace(/^ISA:\s*/i, "");
+      btn.innerHTML = `<span class="tab-kind">ISA</span><span>${escHtml(label)}</span>`;
       btn.title = state.kernels[k].data.kernel_name || k;
       btn.onclick = () => selectKernel(k);
+      addCloseBtn(btn, "kernel", k);
       tabsEl.appendChild(btn);
     }
   }
@@ -675,7 +762,13 @@
       ctx.moveTo(x, 16);
       ctx.lineTo(x, H);
       ctx.stroke();
-      ctx.fillText(tMs.toFixed(2) + " ms", x + 3, 13);
+      if (i === ticks) {
+        ctx.textAlign = "right";
+        ctx.fillText(tMs.toFixed(2) + " ms", x - 3, 13);
+        ctx.textAlign = "left";
+      } else {
+        ctx.fillText(tMs.toFixed(2) + " ms", x + 3, 13);
+      }
     }
 
     const filtering = Boolean(state.searchQuery.trim() || state.selectedOp);
@@ -799,6 +892,9 @@
   }
 
   function renderAll() {
+    if (state.mode === "profiles") {
+      return;
+    }
     if (state.mode === "isa") {
       renderIsaCanvas();
       return;
@@ -1283,10 +1379,12 @@
     state.selectedOp = "";
     state.selectedEvent = null;
     state.bubbleCursor = -1;
+    browserPanel.hidden = true;
     inspectorPanel.hidden = true;
     isaSection.hidden = true;
     timelineSection.hidden = false;
     rebuildTabs();
+    if (remote.manifest) updateShareUrl(pair.shareQuery || "");
 
     timelineWrap.hidden = true;
     singleGrid.hidden = true;
@@ -1435,10 +1533,15 @@
     state.selectedOp = "";
     state.selectedEvent = null;
     state.bubbleCursor = -1;
+    browserPanel.hidden = true;
     inspectorPanel.hidden = true;
     isaSection.hidden = true;
     timelineSection.hidden = false;
     rebuildTabs();
+    if (remote.manifest) {
+      const pid = state.traces[key]?.profileId;
+      updateShareUrl(pid ? `trace=${encodeURIComponent(pid)}` : "");
+    }
 
     compareWrap.hidden = true;
     compareKpis.hidden = true;
@@ -1754,6 +1857,110 @@
     return { kernel: k, block: k.blocks[idx], idx };
   }
 
+  function renderIsaArgs(kernel, block) {
+    const args = kernel?.args || [];
+    if (!args.length) {
+      isaArgsDrawer.hidden = true;
+      return;
+    }
+    isaArgsDrawer.hidden = false;
+
+    // Cache total kernel-wide buffer reference counts once per kernel
+    if (!kernel._argKernelUses) {
+      const ku = {};
+      for (const bl of kernel.blocks || []) {
+        for (const ins of bl.instructions || []) {
+          if (ins.buffer) ku[ins.buffer] = (ku[ins.buffer] || 0) + 1;
+        }
+      }
+      kernel._argKernelUses = ku;
+    }
+    const kernelUses = kernel._argKernelUses;
+
+    // Count buffer references in the currently selected basic block
+    const blockUses = {};
+    for (const ins of block?.instructions || []) {
+      if (ins.buffer) blockUses[ins.buffer] = (blockUses[ins.buffer] || 0) + 1;
+    }
+
+    // Group space counts for the concise drawer summary
+    let nDev = 0;
+    let nConst = 0;
+    let nTg = 0;
+    let nBuiltin = 0;
+    for (const a of args) {
+      if (a.space === "device") nDev++;
+      else if (a.space === "constant") nConst++;
+      else if (a.space === "threadgroup") nTg++;
+      else nBuiltin++;
+    }
+    const spaceParts = [];
+    if (nDev) spaceParts.push(`${nDev} device`);
+    if (nConst) spaceParts.push(`${nConst} constant`);
+    if (nTg) spaceParts.push(`${nTg} threadgroup`);
+    if (nBuiltin) spaceParts.push(`${nBuiltin} builtin${nBuiltin === 1 ? "" : "s"}`);
+
+    const activeEntries = Object.entries(blockUses).sort((a, b) => b[1] - a[1]);
+    const activeHtml = activeEntries.length
+      ? `Active in Block ${escHtml(block?.name || "")}: ` +
+        activeEntries.map(([nm, cnt]) => `<code>${escHtml(nm)}</code> (${cnt} op${cnt === 1 ? "" : "s"})`).join(", ")
+      : `No named buffers referenced in Block ${escHtml(block?.name || "")}`;
+
+    isaArgsSummary.innerHTML =
+      `<span class="isa-args-summary-title">Kernel Parameters (${args.length})</span>` +
+      `<span class="isa-args-summary-meta">${escHtml(spaceParts.join(" · "))}</span>` +
+      `<span class="isa-args-summary-active">${activeHtml}</span>`;
+
+    const rowsHtml = args
+      .map((a) => {
+        const bCnt = blockUses[a.name] || 0;
+        const kCnt = kernelUses[a.name] || 0;
+        const dotCls =
+          a.space === "device"
+            ? "space-dev"
+            : a.space === "threadgroup"
+              ? "space-tg"
+              : a.space === "constant"
+                ? "space-cst"
+                : "space-sys";
+        const rowCls = bCnt > 0 ? "arg-row-active" : a.unused ? "arg-row-unused" : "";
+        const spaceLbl =
+          a.space === "device" || a.space === "constant" || a.space === "threadgroup"
+            ? a.space
+            : "builtin";
+        const typeText =
+          spaceLbl === "builtin" && a.space && a.space !== a.type
+            ? `${a.type} (${a.space})`
+            : a.type || "—";
+        return `<tr class="${rowCls}">
+          <td class="arg-reg-cell">${escHtml(a.reg)}</td>
+          <td class="arg-name-cell">${escHtml(a.name)}</td>
+          <td style="white-space:nowrap"><span class="arg-space-dot ${dotCls}"></span>${escHtml(spaceLbl)}</td>
+          <td class="arg-type-cell">${escHtml(typeText)}</td>
+          <td style="color:var(--muted);white-space:nowrap">${escHtml(a.access || "—")}</td>
+          <td class="num">${bCnt > 0 ? `<span class="arg-use-hi">${bCnt}</span>` : "—"}</td>
+          <td class="num" style="color:var(--muted)">${kCnt > 0 ? kCnt : "—"}</td>
+        </tr>`;
+      })
+      .join("");
+
+    isaArgsEl.innerHTML =
+      `<table class="isa-args-table">
+        <thead>
+          <tr>
+            <th>Reg</th>
+            <th>Parameter</th>
+            <th>Space</th>
+            <th>Type</th>
+            <th>Access</th>
+            <th class="num">Block Ops</th>
+            <th class="num">Kernel Ops</th>
+          </tr>
+        </thead>
+        <tbody>${rowsHtml}</tbody>
+      </table>`;
+  }
+
   function selectKernel(key) {
     const kObj = state.kernels[key];
     if (!kObj) return;
@@ -1763,15 +1970,23 @@
     state.isaBlockIdx = k.default_block || 0;
     state.isaSelectedInstId = null;
 
+    browserPanel.hidden = true;
     timelineSection.hidden = true;
     storySection.hidden = true;
     evidenceBanner.hidden = true;
     isaSection.hidden = false;
     rebuildTabs();
+    if (remote.manifest) {
+      const pid = kObj.profileId;
+      updateShareUrl(pid ? `trace=${encodeURIComponent(pid)}` : "");
+    }
 
     document.getElementById("isa-kernel-name").textContent = k.kernel_name || key;
-    document.getElementById("isa-meta").textContent =
-      `Source: ${k.source || kObj.file}  ·  Target: ${k.target_triple || "air64"}  ·  ${k.latency_model || ""}`;
+    const totalInsts = k.summary?.instructions ?? (k.blocks || []).reduce((acc, b) => acc + (b.inst_count || 0), 0);
+    const metaEl = document.getElementById("isa-meta");
+    metaEl.textContent =
+      `Source: ${k.source || kObj.file}  ·  Target: ${k.target_triple || "air64"}  ·  ${(k.blocks || []).length} blocks  ·  ${totalInsts.toLocaleString()} insts`;
+    metaEl.title = k.latency_model || "";
 
     // Populate Basic Block dropdown
     isaBlockSelect.innerHTML = "";
@@ -1784,16 +1999,8 @@
       isaBlockSelect.appendChild(opt);
     });
 
-    // Kernel buffer arguments pills
-    const argsEl = document.getElementById("isa-args");
-    argsEl.innerHTML = (k.args || [])
-      .map((a) => {
-        const spCls =
-          a.space === "device" ? "arg-dev" : a.space === "threadgroup" ? "arg-tg" : a.space === "constant" ? "arg-cst" : "";
-        const unCls = a.unused ? " arg-unused" : "";
-        return `<span class="arg-pill ${spCls}${unCls}"><b>${escHtml(a.reg)} ${escHtml(a.name)}</b> · ${escHtml(a.space)} ${escHtml(a.type)}${a.access ? " (" + escHtml(a.access) + ")" : ""}</span>`;
-      })
-      .join("");
+    // Collapse large parameter lists (> 6) by default so the cycle timeline is immediately above the fold
+    isaArgsDrawer.open = (k.args || []).length <= 6;
 
     // Default to 2 iters on loop blocks so cross-iteration pipelining is visible immediately!
     const defBlk = k.blocks[state.isaBlockIdx];
@@ -1868,6 +2075,7 @@
       `Block ${block.name}${block.is_loop ? " (Loop)" : ""} · ${sched.numIters} iter${sched.numIters > 1 ? "s" : ""} × ${sched.numWarps} SIMDgroup${sched.numWarps > 1 ? "s" : ""}` +
       (sched.numWarps > 1 ? " · red vertical bands = all warps stalled" : " · purple arrows = loop-carried phi deps");
 
+    renderIsaArgs(kernel, block);
     renderIsaTable();
     renderIsaInspector();
     renderIsaCanvas();
@@ -1897,7 +2105,7 @@
     const pipeColors = kernel.pipe_colors || {};
     const leftPad = 152;
     const rightPad = 16;
-    const topPad = 26;
+    const topPad = sched.numIters > 1 ? 38 : 26;
     const baseLaneH = 36;
     const subRowH = sched.numWarps > 1 ? 18 : 22;
     const gap = 7;
@@ -1962,7 +2170,13 @@
       ctx.moveTo(x, 16);
       ctx.lineTo(x, H);
       ctx.stroke();
-      ctx.fillText(`${Math.round(cyc)}c`, x + 3, 13);
+      if (i === ticks) {
+        ctx.textAlign = "right";
+        ctx.fillText(`${Math.round(cyc)}c`, x - 3, 13);
+        ctx.textAlign = "left";
+      } else {
+        ctx.fillText(`${Math.round(cyc)}c`, x + 3, 13);
+      }
     }
 
     // Lanes
@@ -1988,7 +2202,7 @@
       }
     }
 
-    // Loop iteration start markers (when Loop Iters > 1)
+    // Loop iteration start markers (when Loop Iters > 1) drawn cleanly in their own sub-band below cycle ticks
     if (sched.numIters > 1 && sched.iter_bounds?.length) {
       ctx.save();
       ctx.setLineDash([4, 3]);
@@ -1999,10 +2213,10 @@
         if (ib.start < cStart || ib.start > cEnd) continue;
         const x = toX(ib.start);
         ctx.beginPath();
-        ctx.moveTo(x, topPad - 4);
+        ctx.moveTo(x, topPad - 15);
         ctx.lineTo(x, H - 6);
         ctx.stroke();
-        ctx.fillText(`iter ${ib.iter}`, x + 3, topPad - 7);
+        ctx.fillText(`iter ${ib.iter}`, x + 4, topPad - 5);
       }
       ctx.restore();
     }
@@ -2135,6 +2349,8 @@
     renderIsaInspector();
     renderIsaTable();
     renderIsaCanvas();
+    const selRow = document.querySelector("#isa-table tbody tr.selected");
+    if (selRow) selRow.scrollIntoView({ block: "nearest" });
   }
 
   function renderIsaInspector() {
@@ -2270,6 +2486,7 @@
   }
 
   function doZoom(factor, anchorFrac = 0.5, which = "both") {
+    if (state.mode === "profiles") return;
     if (state.mode === "isa") {
       if (!state.isaSchedule) return;
       zoomView(state.isaView, Math.max(20, state.isaSchedule.total_cycles + 6), factor, anchorFrac, 12);
@@ -2296,6 +2513,7 @@
   }
 
   function doPan(frac) {
+    if (state.mode === "profiles") return;
     if (state.mode === "isa") {
       if (!state.isaSchedule) return;
       panView(state.isaView, Math.max(20, state.isaSchedule.total_cycles + 6), frac);
@@ -2316,6 +2534,7 @@
   }
 
   function doReset() {
+    if (state.mode === "profiles") return;
     if (state.mode === "isa") {
       if (!state.isaSchedule) return;
       state.isaView.start = 0;
@@ -2504,6 +2723,10 @@
     }
 
     // Hover tooltips
+    if (state.mode === "profiles") {
+      tip.style.display = "none";
+      return;
+    }
     if (state.mode === "isa") {
       const hit = findHitIn(cvIsa, state.isaView.rects, ev.clientX, ev.clientY);
       if (hit && hit.ins) {
@@ -2658,7 +2881,10 @@
     }
     if (ev.key === "/") {
       ev.preventDefault();
-      searchInput.focus();
+      if (state.mode === "profiles") browserSearch.focus();
+      else searchInput.focus();
+    } else if (state.mode === "profiles") {
+      return;
     } else if (ev.key === "r" || ev.key === "R" || ev.key === "0") {
       doReset();
     } else if (ev.key === "+" || ev.key === "=" || ev.key === "w" || ev.key === "W") {
@@ -2764,7 +2990,6 @@
     activeShareQuery: "",
   };
 
-  const btnProfiles = document.getElementById("btn-profiles");
   const btnShare = document.getElementById("btn-share");
   const btnLock = document.getElementById("btn-lock");
   const browserPanel = document.getElementById("browser-panel");
@@ -2773,7 +2998,6 @@
   const browserTags = document.getElementById("browser-tags");
   const browserTable = document.getElementById("browser-table");
   const btnBrowserCompare = document.getElementById("btn-browser-compare");
-  const btnBrowserClose = document.getElementById("btn-browser-close");
   const unlockBackdrop = document.getElementById("unlock-backdrop");
   const unlockTitle = document.getElementById("unlock-title");
   const unlockForm = document.getElementById("unlock-form");
@@ -2851,6 +3075,22 @@
     }
   }
 
+  function selectProfilesPage({ updateUrl = true } = {}) {
+    state.mode = "profiles";
+    tip.style.display = "none";
+    timelineSection.hidden = true;
+    isaSection.hidden = true;
+    storySection.hidden = true;
+    evidenceBanner.hidden = true;
+    inspectorPanel.hidden = true;
+    isaInspector.hidden = true;
+    browserPanel.hidden = false;
+    rebuildTabs();
+    renderBrowserTags();
+    renderBrowserTable();
+    if (updateUrl) updateShareUrl("");
+  }
+
   async function loadRemoteProfile(profileId, { focus = true, updateUrl = true } = {}) {
     if (!remote.manifest) return null;
     const entry = (remote.manifest.profiles || []).find((p) => p.id === profileId);
@@ -2869,6 +3109,9 @@
       if (reg) {
         if (reg.kind === "trace" && state.traces[reg.key]) {
           state.traces[reg.key].title = entry.title || state.traces[reg.key].title;
+          state.traces[reg.key].profileId = profileId;
+        } else if (reg.kind === "kernel" && state.kernels[reg.key]) {
+          state.kernels[reg.key].profileId = profileId;
         }
         remote.loadedIds.set(profileId, reg);
       }
@@ -2900,12 +3143,12 @@
     const entryA = remote.manifest.profiles.find((p) => p.id === idA);
     const entryB = remote.manifest.profiles.find((p) => p.id === idB);
     const name = `${(entryA?.title || idA).slice(0, 24)} vs ${(entryB?.title || idB).slice(0, 24)}`;
+    const shareQuery = `compare=${encodeURIComponent(idA)},${encodeURIComponent(idB)}`;
     state.pairs = state.pairs.filter((p) => p.id !== pairId);
-    state.pairs.unshift({ id: pairId, name, baseKey: regA.key, optKey: regB.key });
+    state.pairs.unshift({ id: pairId, name, baseKey: regA.key, optKey: regB.key, shareQuery });
     rebuildTabs();
     selectPair(pairId);
-    updateShareUrl(`compare=${encodeURIComponent(idA)},${encodeURIComponent(idB)}`);
-    browserPanel.hidden = true;
+    updateShareUrl(shareQuery);
   }
 
   function renderBrowserTags() {
@@ -2944,33 +3187,48 @@
     });
 
     btnBrowserCompare.hidden = remote.selectedForCompare.length !== 2;
-    browserTitle.textContent = `${remote.manifest.site_title || "Stored Profiles"} — ${list.length} of ${(remote.manifest.profiles || []).length} profiles`;
+    const totalCount = (remote.manifest.profiles || []).length;
+    browserTitle.textContent =
+      list.length === totalCount
+        ? `Stored Profiles (${totalCount})`
+        : `Stored Profiles (${list.length} of ${totalCount})`;
 
     const rowsHtml = list.map((p) => {
       const checked = remote.selectedForCompare.includes(p.id) ? "checked" : "";
-      const loadedCls = remote.loadedIds.has(p.id) ? "loaded-row" : "";
+      const isLoaded = remote.loadedIds.has(p.id);
+      const loadedCls = isLoaded ? "loaded-row" : "";
       const isTrace = p.kind === "trace";
+      const kindBadge =
+        p.kind === "kernel_isa"
+          ? `<span class="prof-kind prof-kind-isa">ISA</span>`
+          : p.kind === "perf_story"
+            ? `<span class="prof-kind prof-kind-story">STORY</span>`
+            : p.ane_ops
+              ? `<span class="prof-kind prof-kind-ane">ANE+GPU</span>`
+              : `<span class="prof-kind prof-kind-trace">TRACE</span>`;
       const metrics = [];
       if (p.gpu_ms != null) metrics.push(`GPU ${p.gpu_ms} ms`);
       if (p.ane_ops) metrics.push(`<span class="prof-metric-ane">ANE ${p.ane_ops}L (${p.ane_ms} ms)</span>`);
-      if (p.kind === "kernel_isa") metrics.push(`ISA ${p.events} insts`);
+      if (p.kind === "kernel_isa") metrics.push(`${p.events} insts${p.cycles ? ` · ${p.cycles} cyc` : ""}`);
       else if (p.events) metrics.push(`${p.events} ev`);
       const tagsHtml = (p.tags || []).map((t) => `<span class="prof-tag">${escHtml(t)}</span>`).join("");
       const notesHtml = p.notes ? `<div class="prof-notes">${escHtml(p.notes)}</div>` : "";
+      const btnCls = isLoaded ? "btn prof-btn-sm btn-open-prof" : "btn btn-accent prof-btn-sm btn-open-prof";
+      const btnLbl = isLoaded ? "View" : "Open";
       return `
         <tr class="${loadedCls}" data-pid="${escHtml(p.id)}">
           <td style="width:28px;text-align:center">${isTrace ? `<input type="checkbox" class="cmp-chk" data-pid="${escHtml(p.id)}" ${checked} title="Select 2 traces to Compare" />` : ""}</td>
-          <td style="white-space:nowrap;color:var(--muted)">${escHtml(p.date)}</td>
+          <td class="mono" style="white-space:nowrap;color:var(--muted);font-size:11.5px">${escHtml(p.date)}</td>
           <td>
-            <div class="prof-title-main">${escHtml(p.title)}</div>
+            <div class="prof-title-row">${kindBadge}<span class="prof-title-main">${escHtml(p.title)}</span></div>
             ${notesHtml}
           </td>
           <td style="white-space:nowrap">${escHtml(p.author)}</td>
           <td>${tagsHtml}</td>
-          <td style="white-space:nowrap">${metrics.join(" · ") || "—"}</td>
-          <td style="white-space:nowrap;color:var(--muted)">${p.stored_kb != null ? `${p.stored_kb} KB` : "—"}</td>
+          <td class="prof-metrics">${metrics.join(" · ") || "—"}</td>
+          <td class="mono" style="white-space:nowrap;color:var(--muted);font-size:11.5px">${p.stored_kb != null ? `${p.stored_kb} KB` : "—"}</td>
           <td style="white-space:nowrap">
-            <button type="button" class="btn btn-accent prof-btn-sm btn-open-prof" data-pid="${escHtml(p.id)}">Open</button>
+            <button type="button" class="${btnCls}" data-pid="${escHtml(p.id)}">${btnLbl}</button>
           </td>
         </tr>`;
     }).join("");
@@ -2988,26 +3246,44 @@
           <th></th>
         </tr>
       </thead>
-      <tbody>${rowsHtml || '<tr><td colspan="8" style="text-align:center;color:var(--muted);padding:16px">No profiles match your filter.</td></tr>'}</tbody>`;
+      <tbody>${rowsHtml || '<tr><td colspan="8" style="text-align:center;color:var(--muted);padding:20px">No profiles match your filter.</td></tr>'}</tbody>`;
 
-    browserTable.querySelectorAll(".btn-open-prof").forEach((btn) => {
-      btn.onclick = async () => {
-        const pid = btn.getAttribute("data-pid");
+    const openProfileFromRow = async (pid, btn) => {
+      const origLbl = btn ? btn.textContent : "Open";
+      if (btn) {
         btn.disabled = true;
         btn.textContent = "Loading…";
-        try {
-          await loadRemoteProfile(pid, { focus: true, updateUrl: true });
-          browserPanel.hidden = true;
-        } catch (err) {
-          alert("Failed to load profile: " + err.message);
-        } finally {
+      }
+      try {
+        await loadRemoteProfile(pid, { focus: true, updateUrl: true });
+      } catch (err) {
+        alert("Failed to load profile: " + err.message);
+      } finally {
+        if (btn) {
           btn.disabled = false;
-          btn.textContent = "Open";
+          btn.textContent = origLbl;
         }
+      }
+    };
+
+    browserTable.querySelectorAll(".btn-open-prof").forEach((btn) => {
+      btn.onclick = (ev) => {
+        ev.stopPropagation();
+        openProfileFromRow(btn.getAttribute("data-pid"), btn);
+      };
+    });
+
+    browserTable.querySelectorAll("tbody tr[data-pid]").forEach((tr) => {
+      tr.onclick = (ev) => {
+        if (ev.target && (ev.target.tagName === "INPUT" || ev.target.closest("button"))) return;
+        const pid = tr.getAttribute("data-pid");
+        const btn = tr.querySelector(".btn-open-prof");
+        openProfileFromRow(pid, btn);
       };
     });
 
     browserTable.querySelectorAll(".cmp-chk").forEach((chk) => {
+      chk.onclick = (ev) => ev.stopPropagation();
       chk.onchange = () => {
         const pid = chk.getAttribute("data-pid");
         if (chk.checked) {
@@ -3022,9 +3298,6 @@
   }
 
   async function onManifestUnlocked() {
-    const count = (remote.manifest.profiles || []).length;
-    btnProfiles.hidden = false;
-    btnProfiles.textContent = `Profiles (${count})`;
     if (remote.config?.encrypted) btnLock.hidden = false;
     if (remote.manifest.site_title) {
       document.title = remote.manifest.site_title;
@@ -3042,12 +3315,9 @@
       await compareRemoteProfiles(idA, idB);
     } else if (traceParam) {
       const loaded = await loadRemoteProfile(traceParam.trim(), { focus: true, updateUrl: true });
-      if (!loaded) browserPanel.hidden = false;
-    } else if (count > 0) {
-      await loadRemoteProfile(remote.manifest.profiles[0].id, { focus: true, updateUrl: true });
-      browserPanel.hidden = false;
+      if (!loaded) selectProfilesPage({ updateUrl: false });
     } else {
-      browserPanel.hidden = false;
+      selectProfilesPage({ updateUrl: false });
     }
   }
 
@@ -3066,11 +3336,6 @@
     await onManifestUnlocked();
   }
 
-  btnProfiles.onclick = () => {
-    browserPanel.hidden = !browserPanel.hidden;
-    if (!browserPanel.hidden) renderBrowserTable();
-  };
-  btnBrowserClose.onclick = () => { browserPanel.hidden = true; };
   browserSearch.addEventListener("input", () => {
     remote.search = browserSearch.value;
     renderBrowserTable();
@@ -3104,7 +3369,9 @@
   };
   btnUnlockCancel.onclick = () => {
     unlockBackdrop.hidden = true;
+    timelineSection.hidden = false;
     emptyState.hidden = false;
+    cv.hidden = true;
   };
   unlockForm.addEventListener("submit", async (ev) => {
     ev.preventDefault();
@@ -3162,6 +3429,7 @@
                 try { localStorage.removeItem("tv_passphrase"); sessionStorage.removeItem("tv_passphrase"); } catch (_) {}
               }
             }
+            timelineSection.hidden = true;
             unlockBackdrop.hidden = false;
             unlockInput.focus();
             return;

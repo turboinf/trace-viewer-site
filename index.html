@@ -8,12 +8,11 @@
 </head>
 <body>
 <header class="topbar">
-  <div>
+  <div class="topbar-brand">
     <h1>Trace Viewer</h1>
-    <div class="sub">GPU timelines, Bubble Root-Cause Dependencies, Before/After Compare &amp; Metal/MLX Kernel ISA · Click any event or red gap to see what it waited for · Wheel = zoom · Drag = pan · Drop JSON</div>
+    <div class="sub">GPU timelines · Bubble Root-Cause · Before/After Compare · Metal/MLX Kernel ISA</div>
   </div>
   <div class="topbar-actions">
-    <button id="btn-profiles" class="btn btn-accent" hidden title="Browse all team profiles stored in Git LFS">Profiles</button>
     <button id="btn-share" class="btn" hidden title="Copy a direct link to the currently open trace or comparison">Copy Link</button>
     <button id="btn-lock" class="btn" hidden title="Forget saved passphrase and lock viewer">Lock</button>
     <label class="btn" title="Load local trace, profile, perf_story, or kernel_isa JSON / .json.gz files">
@@ -24,7 +23,9 @@
   </div>
 </header>
 
-<!-- Hosted Profile Browser (auto-enabled when data/site_config.json is present) -->
+<nav class="tabs" id="tabs" aria-label="Open views"></nav>
+
+<!-- Dedicated Hosted Profile Archive Tab / Page (auto-enabled when data/site_config.json is present) -->
 <section class="browser-panel" id="browser-panel" hidden>
   <div class="browser-head">
     <div>
@@ -34,7 +35,6 @@
     <div class="browser-head-actions">
       <input id="browser-search" type="search" placeholder="Search title, author, tag, hardware …" />
       <button id="btn-browser-compare" class="btn btn-accent" hidden>Compare Selected (2)</button>
-      <button id="btn-browser-close" class="btn">Hide</button>
     </div>
   </div>
   <div class="browser-tags" id="browser-tags"></div>
@@ -42,8 +42,6 @@
     <table class="browser-table" id="browser-table"></table>
   </div>
 </section>
-
-<div class="tabs" id="tabs"></div>
 
 <!-- Code-to-Profile Attribution Story (auto-shown when a perf_story JSON is loaded) -->
 <section class="story-section" id="story-section" hidden>
@@ -224,18 +222,18 @@
 <section id="isa-section" hidden>
   <div class="isa-header card">
     <div class="isa-head-row">
-      <div>
+      <div class="isa-title-col">
         <div class="story-kicker">METAL / MLX AIR64 INSTRUCTION LATENCY &amp; SSA DEPENDENCY GRAPH</div>
         <h2 id="isa-kernel-name" class="isa-title"></h2>
         <div id="isa-meta" class="story-meta"></div>
       </div>
       <div class="isa-head-controls">
-        <label class="chk-pill">
-          Basic Block:
+        <label class="ctrl-select">
+          <span class="ctrl-lbl">Block</span>
           <select id="isa-block-select"></select>
         </label>
-        <label class="chk-pill" title="Unroll loop body across multiple consecutive iterations to visualize cross-iteration software pipelining & Initiation Interval (II)">
-          Loop Iters:
+        <label class="ctrl-select" title="Unroll loop body across multiple consecutive iterations to visualize cross-iteration software pipelining &amp; Initiation Interval (II)">
+          <span class="ctrl-lbl">Iters</span>
           <select id="isa-iters-select">
             <option value="1" selected>1 iter</option>
             <option value="2">2 iters</option>
@@ -243,10 +241,10 @@
             <option value="4">4 iters</option>
           </select>
         </label>
-        <label class="chk-pill" title="Simulate concurrent SIMDgroups (warps) sharing one Apple GPU core to visualize hardware latency hiding across memory stalls">
-          SIMDgroups:
+        <label class="ctrl-select" title="Simulate concurrent SIMDgroups (warps) sharing one Apple GPU core to visualize hardware latency hiding across memory stalls">
+          <span class="ctrl-lbl">Warps</span>
           <select id="isa-warps-select">
-            <option value="1" selected>1 SG (single warp)</option>
+            <option value="1" selected>1 SG</option>
             <option value="2">2 SGs</option>
             <option value="4">4 SGs</option>
             <option value="8">8 SGs</option>
@@ -261,9 +259,12 @@
         <button id="btn-isa-reset" class="btn">Reset Zoom</button>
       </div>
     </div>
-    <div id="isa-kpis" class="stats-bar" style="margin-top:8px;margin-bottom:6px"></div>
+    <div id="isa-kpis" class="stats-bar"></div>
     <div id="isa-pipe-util" class="pipe-util-bar" hidden></div>
-    <div id="isa-args" class="isa-args-bar"></div>
+    <details id="isa-args-drawer" class="isa-args-drawer" hidden>
+      <summary id="isa-args-summary" class="isa-args-summary"></summary>
+      <div id="isa-args" class="isa-args-list-wrap"></div>
+    </details>
   </div>
 
   <div class="pane" style="margin-top:10px">
